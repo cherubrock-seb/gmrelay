@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 USER_AGENT = f"GMRelay/{VERSION} Python/{platform.python_version()}"
 WORK_TYPES = ("ANY", "GMPROTH", "GMPRP", "GMPMINUS1", "GMECM", "GMCHAIN")
 RESULT_LIMIT = 16 * 1024
@@ -291,13 +291,44 @@ def append_worktodo(config: Dict[str, Any], line: str) -> None:
     log(f"Added to {path.name}: {line}")
 
 
-def sync_assignments(config: Dict[str, Any], state: Dict[str, Any]) -> List[Dict[str, Any]]:
+def remove_worktodo_line(config: Dict[str, Any], line: str) -> None:
+    path = Path(config["workdir"]) / config.get("work_file", "worktodo.txt")
+    if not path.exists():
+        return
+    lines = path.read_text(encoding="utf-8", errors="strict").splitlines()
+    filtered = [item for item in lines if item.strip() != line.strip()]
+    if len(filtered) == len(lines):
+        return
+    content = "\n".join(filtered)
+    if content:
+        content += "\n"
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent), text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+    log(f"Removed completed work from {path.name}: {line}")
+
+
+def sync_assignments(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    append_active: bool = True,
+) -> List[Dict[str, Any]]:
     response = api_call(config, "/api/work/mine")
     assignments = response.get("assignments", [])
     state["assignments"] = {item["assignment_id"]: item for item in assignments}
-    for item in assignments:
-        if item.get("status") == "active":
-            append_worktodo(config, item["worktodo_line"])
+    if append_active:
+        for item in assignments:
+            if item.get("status") == "active" and not assignment_has_local_result(config, item):
+                append_worktodo(config, item["worktodo_line"])
     return assignments
 
 
@@ -353,15 +384,17 @@ def request_specific_work(
             raise ValueError("Invalid exponent range")
     if count < 1 or count > 4:
         raise ValueError("--count must be between 1 and 4")
+    if exponent is not None and count != 1:
+        raise ValueError("An exact exponent request accepts only --count 1")
 
     workdir = Path(config["workdir"])
     workdir.mkdir(parents=True, exist_ok=True)
     with SingleInstance(workdir / ".gmrelay.lock"):
         state = load_state(config)
-        sync_assignments(config, state)
+        sync_assignments(config, state, append_active=False)
         submit_results(config, state)
         checkin(config, state)
-        sync_assignments(config, state)
+        sync_assignments(config, state, append_active=True)
 
         assigned = 0
         for _ in range(count):
@@ -396,6 +429,77 @@ def request_specific_work(
             raise RuntimeError("No work was assigned for the requested type and exponent range")
 
 
+def parse_worktodo_signature(line: str) -> Dict[str, Any]:
+    try:
+        work_type, payload = line.strip().split("=", 1)
+        parts = [part.strip() for part in payload.split(",")]
+        exponent = int(parts[0])
+    except (ValueError, IndexError):
+        return {}
+    signature: Dict[str, Any] = {"work_type": work_type.upper(), "exponent": exponent}
+    if signature["work_type"] == "GMPMINUS1" and len(parts) >= 3:
+        signature.update({"B1": parts[1], "B2": parts[2]})
+    elif signature["work_type"] == "GMECM" and len(parts) >= 4:
+        signature.update({"B1": parts[1], "B2": parts[2], "curves": int(parts[3])})
+        if len(parts) >= 5:
+            signature["sigma"] = parts[4]
+    return signature
+
+
+def optional_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    return str(value)
+
+
+def assignment_matches_result(assignment: Dict[str, Any], result: Dict[str, Any]) -> bool:
+    try:
+        exponent = int(result.get("exponent"))
+    except (TypeError, ValueError):
+        return False
+    mode = str(result.get("mode", ""))
+    if int(assignment.get("exponent", -1)) != exponent:
+        return False
+    if not compatible(str(assignment.get("work_type")), mode):
+        return False
+
+    signature = parse_worktodo_signature(str(assignment.get("worktodo_line", "")))
+    if not signature:
+        return True
+    if signature.get("work_type") in ("GMPROTH", "GMPRP"):
+        return True
+    if signature.get("B1") != optional_text(result.get("B1")):
+        return False
+    result_b2 = optional_text(result.get("B2"))
+    if result_b2 is not None and signature.get("B2") != result_b2:
+        return False
+    if signature.get("work_type") == "GMECM":
+        try:
+            if int(signature.get("curves")) != int(result.get("curves")):
+                return False
+        except (TypeError, ValueError):
+            return False
+        requested_sigma = optional_text(signature.get("sigma"))
+        actual_sigma = optional_text(result.get("sigma"))
+        if requested_sigma not in (None, "0") and actual_sigma is not None and requested_sigma != actual_sigma:
+            return False
+    return True
+
+
+def assignment_has_local_result(config: Dict[str, Any], assignment: Dict[str, Any]) -> bool:
+    workdir = Path(config["workdir"])
+    for path in result_files(workdir):
+        try:
+            if path.stat().st_size > RESULT_LIMIT:
+                continue
+            result = json.loads(path.read_text(encoding="utf-8"))
+            if assignment_matches_result(assignment, result):
+                return True
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    return False
+
+
 def compatible(work_type: str, mode: str) -> bool:
     return {
         "GMPROTH": mode == "gm-proth",
@@ -428,12 +532,16 @@ def submit_results(config: Dict[str, Any], state: Dict[str, Any]) -> None:
             result = json.loads(raw.decode("utf-8"))
             exponent = int(result.get("exponent"))
             mode = str(result.get("mode", ""))
-            matches = [a for a in state["assignments"].values()
-                       if a.get("status") == "active"
-                       and int(a.get("exponent", -1)) == exponent
-                       and compatible(str(a.get("work_type")), mode)]
+            same_mode = [a for a in state["assignments"].values()
+                         if a.get("status") == "active"
+                         and int(a.get("exponent", -1)) == exponent
+                         and compatible(str(a.get("work_type")), mode)]
+            matches = [a for a in same_mode if assignment_matches_result(a, result)]
             if len(matches) > 1:
                 log(f"Submission deferred because multiple assignments match {path}")
+                continue
+            if same_mode and not matches:
+                log(f"Submission deferred because no active assignment has matching bounds for {path}")
                 continue
             envelope: Dict[str, Any] = {"result": result}
             if matches:
@@ -445,7 +553,9 @@ def submit_results(config: Dict[str, Any], state: Dict[str, Any]) -> None:
             if assignment and assignment.get("completed"):
                 aid = assignment["assignment_id"]
                 if aid in state["assignments"]:
-                    state["assignments"][aid]["status"] = "completed"
+                    completed_item = state["assignments"][aid]
+                    completed_item["status"] = "completed"
+                    remove_worktodo_line(config, str(completed_item.get("worktodo_line", "")))
                 log(f"Result submitted, assignment completed: {aid}")
                 if assignment.get("required_runs") == 2:
                     log(f"Double-check: {assignment.get('double_check_status')}")
@@ -472,10 +582,10 @@ def run_cycle(config: Dict[str, Any]) -> None:
     workdir.mkdir(parents=True, exist_ok=True)
     with SingleInstance(workdir / ".gmrelay.lock"):
         state = load_state(config)
-        sync_assignments(config, state)
+        sync_assignments(config, state, append_active=False)
         submit_results(config, state)
         checkin(config, state)
-        sync_assignments(config, state)
+        sync_assignments(config, state, append_active=True)
         request_work(config, state)
         save_state(config, state)
 
@@ -483,7 +593,7 @@ def run_cycle(config: Dict[str, Any]) -> None:
 def print_status(config: Dict[str, Any]) -> None:
     assignments = api_call(config, "/api/work/mine").get("assignments", [])
     if not assignments:
-        print("No work attribué")
+        print("No assigned work")
         return
     for item in assignments:
         print(f"{item['status']:9} {item['assignment_id']} {item['worktodo_line']} "
@@ -491,7 +601,11 @@ def print_status(config: Dict[str, Any]) -> None:
 
 
 def return_assignment(config: Dict[str, Any], assignment_id: str) -> None:
+    assignments = api_call(config, "/api/work/mine").get("assignments", [])
+    item = next((row for row in assignments if row.get("assignment_id") == assignment_id), None)
     api_call(config, "/api/work/return", "POST", {"assignment_id": assignment_id})
+    if item:
+        remove_worktodo_line(config, str(item.get("worktodo_line", "")))
     print(f"Work returned: {assignment_id}")
 
 
