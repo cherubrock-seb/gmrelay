@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""GMRelay: client léger pour GMNet et PrMers Gaussian Mersenne.
+"""GMRelay is the official lightweight client for GMNet and PrMers.
 
-Bibliothèque standard uniquement. Compatible Python 3.9+ sur Linux, macOS et Windows.
+GMNet coordinates a public Gaussian Mersenne search at:
+https://gmnet.gaussianmersenne.workers.dev/
+
+The client downloads assignments, updates worktodo.txt, renews leases, finds
+PrMers JSON result files, and submits them automatically. It supports the
+normal record-search scheduler, deep P-1 Stage 1 screening, and factor-only
+mixed P-1 Stage 2 plus ECM campaigns. Standard-library only; Python 3.9+.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 USER_AGENT = f"GMRelay/{VERSION} Python/{platform.python_version()}"
 WORK_TYPES = ("ANY", "GMPROTH", "GMPRP", "GMPMINUS1", "GMECM", "GMCHAIN")
 RESULT_LIMIT = 16 * 1024
@@ -33,11 +39,31 @@ REQUEST_TYPE_ALIASES = {
     "p1": "GMPMINUS1",
     "p-1": "GMPMINUS1",
     "pm1": "GMPMINUS1",
+    "p1s1": "GMPMINUS1",
+    "pm1s1": "GMPMINUS1",
+    "p1-stage1": "GMPMINUS1",
+    "stage1": "GMPMINUS1",
     "ecm": "GMECM",
+    "mixed": "GMCHAIN",
+    "chain": "GMCHAIN",
     "prp": "GMPRP",
     "exact": "GMPROTH",
     "proth": "GMPROTH",
 }
+REQUEST_TYPE_PROFILES = {
+    "p1s1": "pm1-stage1",
+    "pm1s1": "pm1-stage1",
+    "p1-stage1": "pm1-stage1",
+    "stage1": "pm1-stage1",
+    "mixed": "mixed",
+    "chain": "mixed",
+}
+CAMPAIGN_PROFILES = ("default", "pm1-stage1", "mixed")
+CAMPAIGN_CONFIG_KEYS = (
+    "campaign_mode", "pm1_b1", "pm1_b2", "base",
+    "ecm_b1", "ecm_b2", "curves", "sieve_limit", "chunk_bits",
+    "min_exponent", "max_exponent",
+)
 
 
 def default_config_path() -> Path:
@@ -175,6 +201,7 @@ def quick_join(config_path: Path, nickname: str, workdir: Optional[Path] = None)
         "workdir": str(target_dir),
         "work_file": "worktodo.txt",
         "work_type": "ANY",
+        "campaign_mode": "default",
         "cache": 4,
         "interval": DEFAULT_INTERVAL,
         "device_id": str(uuid.uuid4()),
@@ -245,6 +272,9 @@ def setup(config_path: Path) -> None:
         "client_name": "GMRelay",
         "client_version": VERSION,
     }
+    for optional_key in CAMPAIGN_CONFIG_KEYS:
+        if optional_key in current:
+            config[optional_key] = current[optional_key]
     atomic_json(config_path, config, private=True)
     api_call(config, "/api/me")
     print(f"Configuration saved to {config_path}")
@@ -332,16 +362,126 @@ def sync_assignments(
     return assignments
 
 
+def _integer_option(source: Dict[str, Any], key: str, default: int, minimum: int, maximum: int) -> int:
+    value = source.get(key, default)
+    try:
+        integer = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be an integer") from exc
+    if integer < minimum or integer > maximum:
+        raise ValueError(f"{key} must be between {minimum} and {maximum}")
+    return integer
+
+
+def campaign_request_payload(
+    profile: str,
+    source: Dict[str, Any],
+    configured_work_type: str = "ANY",
+) -> Dict[str, Any]:
+    profile = str(profile or "default").lower()
+    if profile not in CAMPAIGN_PROFILES:
+        raise ValueError("campaign_mode must be default, pm1-stage1, or mixed")
+
+    if profile == "default":
+        return {"work_type": configured_work_type}
+
+    sieve_limit = _integer_option(
+        source, "sieve_limit", 1_000_000_000_000, 0, 9_999_999_999_999_999_999
+    )
+    chunk_bits = _integer_option(source, "chunk_bits", 262_144, 1, 16_777_216)
+
+    if profile == "pm1-stage1":
+        b1 = _integer_option(source, "pm1_b1", 250_000, 2, 4_294_967_295)
+        requested_b2 = _integer_option(source, "pm1_b2", b1, 2, 4_294_967_295)
+        if requested_b2 != b1:
+            raise ValueError("pm1-stage1 requires pm1_b2 to equal pm1_b1")
+        base = _integer_option(source, "base", 3, 2, 1_000_000_000_000)
+        return {
+            "work_type": "GMPMINUS1",
+            "generate_if_missing": True,
+            "request_profile": "pm1-stage1",
+            "pm1_b1": b1,
+            "pm1_b2": b1,
+            "base": base,
+            "sieve_limit": sieve_limit,
+            "chunk_bits": chunk_bits,
+        }
+
+    pm1_b1 = _integer_option(source, "pm1_b1", 100_000, 2, 4_294_967_295)
+    pm1_b2 = _integer_option(source, "pm1_b2", 2_000_000, 3, 4_294_967_295)
+    ecm_b1 = _integer_option(source, "ecm_b1", 5_000, 2, 4_294_967_295)
+    ecm_b2 = _integer_option(source, "ecm_b2", 250_000, 3, 4_294_967_295)
+    curves = _integer_option(source, "curves", 5, 1, 10_000_000)
+    if pm1_b2 <= pm1_b1:
+        raise ValueError("mixed campaign requires pm1_b2 greater than pm1_b1")
+    if ecm_b2 <= ecm_b1:
+        raise ValueError("mixed campaign requires ecm_b2 greater than ecm_b1")
+    return {
+        "work_type": "GMCHAIN",
+        "generate_if_missing": True,
+        "request_profile": "mixed",
+        "pm1_b1": pm1_b1,
+        "pm1_b2": pm1_b2,
+        "ecm_b1": ecm_b1,
+        "ecm_b2": ecm_b2,
+        "curves": curves,
+        "sieve_limit": sieve_limit,
+        "chunk_bits": chunk_bits,
+    }
+
+
+def campaign_options_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    output: Dict[str, Any] = {}
+    for argument, key in (
+        ("pm1_b1", "pm1_b1"),
+        ("pm1_b2", "pm1_b2"),
+        ("base", "base"),
+        ("ecm_b1", "ecm_b1"),
+        ("ecm_b2", "ecm_b2"),
+        ("curves", "curves"),
+        ("sieve_limit", "sieve_limit"),
+        ("chunk_bits", "chunk_bits"),
+    ):
+        value = getattr(args, argument, None)
+        if value is not None:
+            output[key] = value
+    return output
+
+
+def apply_campaign_overrides(config: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
+    updated = dict(config)
+    if args.campaign is not None:
+        updated["campaign_mode"] = args.campaign
+    if args.exponent is not None:
+        updated["min_exponent"] = args.exponent
+        updated["max_exponent"] = args.exponent
+    elif args.exponent_range is not None:
+        updated["min_exponent"], updated["max_exponent"] = args.exponent_range
+    updated.update(campaign_options_from_args(args))
+    # Validate and normalize the custom profile before entering the loop.
+    campaign_request_payload(
+        updated.get("campaign_mode", "default"),
+        updated,
+        str(updated.get("work_type", "ANY")),
+    )
+    return updated
+
+
 def request_work(config: Dict[str, Any], state: Dict[str, Any]) -> None:
     active = [a for a in state["assignments"].values() if a.get("status") == "active"]
     target = min(4, max(1, int(config.get("cache", 1))))
     while len(active) < target:
-        payload = {
-            "work_type": config.get("work_type", "ANY"),
-            "client_name": "GMRelay",
+        profile = str(config.get("campaign_mode", "default"))
+        payload = campaign_request_payload(
+            profile,
+            config,
+            str(config.get("work_type", "ANY")),
+        )
+        payload.update({
+            "client_name": str(config.get("client_name", "GMRelay")),
             "client_version": VERSION,
             "device_id": config["device_id"],
-        }
+        })
         if config.get("min_exponent") is not None:
             payload["min_exponent"] = int(config["min_exponent"])
         if config.get("max_exponent") is not None:
@@ -361,7 +501,11 @@ def request_work(config: Dict[str, Any], state: Dict[str, Any]) -> None:
         state["assignments"][item["assignment_id"]] = {**item, "status": "active"}
         active.append(item)
         append_worktodo(config, item["worktodo_line"])
-        log(f"Work assigned: {item['assignment_id']} check {item['check_number']}/{item['required_runs']}")
+        log(
+            f"Work assigned: {item['assignment_id']} "
+            f"campaign={item.get('campaign') or profile} "
+            f"check {item['check_number']}/{item['required_runs']}"
+        )
 
 
 def request_specific_work(
@@ -370,10 +514,15 @@ def request_specific_work(
     exponent: Optional[int] = None,
     exponent_range: Optional[List[int]] = None,
     count: int = 1,
+    campaign_options: Optional[Dict[str, Any]] = None,
 ) -> None:
-    canonical = REQUEST_TYPE_ALIASES.get(request_type.lower())
+    request_key = request_type.lower()
+    canonical = REQUEST_TYPE_ALIASES.get(request_key)
+    profile = REQUEST_TYPE_PROFILES.get(request_key, "default")
     if canonical is None:
-        raise ValueError("Unknown request type. Use p1, ecm, prp, exact, or proth.")
+        raise ValueError(
+            "Unknown request type. Use p1, p1s1, ecm, mixed, prp, exact, or proth."
+        )
     if exponent is not None and exponent_range is not None:
         raise ValueError("Use --exponent or --range, not both.")
     if exponent is not None and not 3 <= exponent <= 2_147_483_647:
@@ -387,6 +536,7 @@ def request_specific_work(
     if exponent is not None and count != 1:
         raise ValueError("An exact exponent request accepts only --count 1")
 
+    options = dict(campaign_options or {})
     workdir = Path(config["workdir"])
     workdir.mkdir(parents=True, exist_ok=True)
     with SingleInstance(workdir / ".gmrelay.lock"):
@@ -398,13 +548,14 @@ def request_specific_work(
 
         assigned = 0
         for _ in range(count):
-            payload: Dict[str, Any] = {
-                "work_type": canonical,
-                "generate_if_missing": True,
+            payload = campaign_request_payload(profile, options, canonical)
+            if profile == "default":
+                payload["generate_if_missing"] = True
+            payload.update({
                 "client_name": "GMRelay",
                 "client_version": VERSION,
                 "device_id": config["device_id"],
-            }
+            })
             if exponent is not None:
                 payload["exact_exponent"] = exponent
             elif exponent_range is not None:
@@ -422,7 +573,8 @@ def request_specific_work(
             assigned += 1
             log(
                 f"Requested {request_type}: {item['assignment_id']} "
-                f"p={item['exponent']} check {item['check_number']}/{item['required_runs']}"
+                f"p={item['exponent']} campaign={item.get('campaign') or profile} "
+                f"check {item['check_number']}/{item['required_runs']}"
             )
         save_state(config, state)
         if assigned == 0:
@@ -443,6 +595,14 @@ def parse_worktodo_signature(line: str) -> Dict[str, Any]:
         signature.update({"B1": parts[1], "B2": parts[2], "curves": int(parts[3])})
         if len(parts) >= 5:
             signature["sigma"] = parts[4]
+    elif signature["work_type"] == "GMCHAIN" and len(parts) >= 6:
+        signature.update({
+            "pm1_B1": parts[1],
+            "pm1_B2": parts[2],
+            "ecm_B1": parts[3],
+            "ecm_B2": parts[4],
+            "curves": int(parts[5]),
+        })
     return signature
 
 
@@ -466,14 +626,23 @@ def assignment_matches_result(assignment: Dict[str, Any], result: Dict[str, Any]
     signature = parse_worktodo_signature(str(assignment.get("worktodo_line", "")))
     if not signature:
         return True
-    if signature.get("work_type") in ("GMPROTH", "GMPRP"):
+    work_type = signature.get("work_type")
+    if work_type in ("GMPROTH", "GMPRP"):
         return True
-    if signature.get("B1") != optional_text(result.get("B1")):
-        return False
+
+    result_b1 = optional_text(result.get("B1"))
     result_b2 = optional_text(result.get("B2"))
-    if result_b2 is not None and signature.get("B2") != result_b2:
-        return False
-    if signature.get("work_type") == "GMECM":
+
+    if work_type == "GMPMINUS1":
+        if signature.get("B1") != result_b1:
+            return False
+        return result_b2 is None or signature.get("B2") == result_b2
+
+    if work_type == "GMECM":
+        if signature.get("B1") != result_b1:
+            return False
+        if result_b2 is not None and signature.get("B2") != result_b2:
+            return False
         try:
             if int(signature.get("curves")) != int(result.get("curves")):
                 return False
@@ -483,7 +652,24 @@ def assignment_matches_result(assignment: Dict[str, Any], result: Dict[str, Any]
         actual_sigma = optional_text(result.get("sigma"))
         if requested_sigma not in (None, "0") and actual_sigma is not None and requested_sigma != actual_sigma:
             return False
-    return True
+        return True
+
+    if work_type == "GMCHAIN" and mode == "gm-pm1":
+        if signature.get("pm1_B1") != result_b1:
+            return False
+        return result_b2 is None or signature.get("pm1_B2") == result_b2
+
+    if work_type == "GMCHAIN" and mode == "gm-ecm":
+        if signature.get("ecm_B1") != result_b1:
+            return False
+        if result_b2 is not None and signature.get("ecm_B2") != result_b2:
+            return False
+        try:
+            return int(signature.get("curves")) == int(result.get("curves"))
+        except (TypeError, ValueError):
+            return False
+
+    return False
 
 
 def assignment_has_local_result(config: Dict[str, Any], assignment: Dict[str, Any]) -> bool:
@@ -611,12 +797,12 @@ def return_assignment(config: Dict[str, Any], assignment_id: str) -> None:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Get GMNet worktodo assignments and submit PrMers results",
+        description="GMNet client for automatic PrMers Gaussian Mersenne work",
         epilog=(
-            "Examples: --request p1 --exponent 15317251 | "
-            "--request ecm --range 15317251 15400000 --count 4 | "
-            "--request prp --exponent 15317251 | "
-            "--request exact --exponent 15317251"
+            "Examples: --request p1s1 --range 10000019 15317226 --b1 250000 --count 4 | "
+            "--campaign pm1-stage1 --range 10000019 15317226 --b1 250000 --loop | "
+            "--campaign mixed --range 15317251 16000000 --b1 100000 --b2 2000000 "
+            "--ecm-b1 5000 --ecm-b2 250000 --curves 5 --loop"
         ),
     )
     p.add_argument("--version", action="version", version=f"GMRelay {VERSION}")
@@ -624,11 +810,29 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--setup", action="store_true", help="advanced interactive configuration")
     p.add_argument("--join", metavar="NICKNAME", help="create a GMNet profile using only a nickname")
     p.add_argument("--start", nargs="?", const="", metavar="NICKNAME", help="join when needed, then run continuously")
-    p.add_argument("--request", choices=tuple(REQUEST_TYPE_ALIASES), help="explicitly request P-1, ECM, PRP, or exact Proth work")
+    p.add_argument(
+        "--request", choices=tuple(REQUEST_TYPE_ALIASES),
+        help="request P-1, Stage-1-only P-1, ECM, factor-only mixed P-1+ECM, PRP, or Proth work",
+    )
+    p.add_argument(
+        "--campaign", choices=CAMPAIGN_PROFILES,
+        help="continuous request profile: default, pm1-stage1, or mixed",
+    )
     scope = p.add_mutually_exclusive_group()
-    scope.add_argument("--exponent", type=int, metavar="P", help="request work for one prime exponent")
-    scope.add_argument("--range", nargs=2, type=int, metavar=("MIN", "MAX"), dest="exponent_range", help="request work inside an exponent range")
-    p.add_argument("--count", type=int, default=1, help="number of assignments to request, from 1 to 4")
+    scope.add_argument("--exponent", type=int, metavar="P", help="use one prime exponent")
+    scope.add_argument(
+        "--range", nargs=2, type=int, metavar=("MIN", "MAX"),
+        dest="exponent_range", help="use a prime-exponent range",
+    )
+    p.add_argument("--count", type=int, default=1, help="one-shot assignments to request, from 1 to 4")
+    p.add_argument("--b1", dest="pm1_b1", type=int, help="P-1 B1 bound")
+    p.add_argument("--b2", dest="pm1_b2", type=int, help="P-1 B2 bound; equal to B1 disables Stage 2")
+    p.add_argument("--base", type=int, help="P-1 base, default 3")
+    p.add_argument("--ecm-b1", type=int, help="ECM B1 bound for mixed campaigns")
+    p.add_argument("--ecm-b2", type=int, help="ECM B2 bound for mixed campaigns")
+    p.add_argument("--curves", type=int, help="ECM curve count for mixed campaigns")
+    p.add_argument("--sieve-limit", type=int, help="admissible q=4kp+1 sieve limit")
+    p.add_argument("--chunk-bits", type=int, help="P-1/ECM Stage 2 product chunk size")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="synchronize once and exit")
     mode.add_argument("--loop", action="store_true", help="synchronize continuously")
@@ -650,6 +854,12 @@ def run_loop(config: Dict[str, Any]) -> None:
 def main() -> int:
     args = parser().parse_args()
     config_path = args.config.expanduser()
+    custom_cli_used = any(
+        value is not None for value in (
+            args.pm1_b1, args.pm1_b2, args.base, args.ecm_b1,
+            args.ecm_b2, args.curves, args.sieve_limit, args.chunk_bits,
+        )
+    )
     try:
         if args.setup:
             setup(config_path)
@@ -664,6 +874,8 @@ def main() -> int:
                     raise ValueError("First start requires a nickname: python3 gmrelay.py --start YOUR_NICKNAME")
                 config = quick_join(config_path, args.start)
             config["server"] = normalize_server(config.get("server", DEFAULT_SERVER))
+            if args.campaign or args.exponent is not None or args.exponent_range is not None or custom_cli_used:
+                config = apply_campaign_overrides(config, args)
             run_loop(config)
             return 0
         if not config:
@@ -678,10 +890,28 @@ def main() -> int:
                 exponent=args.exponent,
                 exponent_range=args.exponent_range,
                 count=args.count,
+                campaign_options=campaign_options_from_args(args),
             )
             return 0
-        if args.exponent is not None or args.exponent_range is not None or args.count != 1:
-            raise ValueError("--exponent, --range, and --count require --request")
+        if args.campaign is not None:
+            if args.count != 1:
+                raise ValueError("--count is only valid with --request")
+            config = apply_campaign_overrides(config, args)
+            if args.status:
+                print_status(config)
+                return 0
+            if args.return_work:
+                return_assignment(config, args.return_work)
+                return 0
+            if args.loop:
+                run_loop(config)
+                return 0
+            run_cycle(config)
+            return 0
+        if args.exponent is not None or args.exponent_range is not None or custom_cli_used or args.count != 1:
+            raise ValueError(
+                "--exponent, --range, bounds, and --count require --request or --campaign"
+            )
         if args.status:
             print_status(config)
             return 0
