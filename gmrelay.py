@@ -7,7 +7,7 @@ https://gmnet.gaussianmersenne.workers.dev/
 The client downloads assignments, updates worktodo.txt, renews leases, finds
 PrMers JSON result files, and submits them automatically. It supports the
 normal record-search scheduler, deep P-1 Stage 1 screening, and factor-only
-mixed P-1 Stage 2 plus ECM campaigns. Standard-library only; Python 3.9+.
+mixed P-1 Stage 2 plus ECM campaigns, and full GM/GQ pair work for TF, P-1, ECM, PRP and Proth. Standard-library only; Python 3.9+.
 """
 
 from __future__ import annotations
@@ -29,9 +29,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-VERSION = "1.5.0"
+VERSION = "1.7.0"
 USER_AGENT = f"GMRelay/{VERSION} Python/{platform.python_version()}"
-WORK_TYPES = ("ANY", "GMPROTH", "GMPRP", "GMPMINUS1", "GMECM", "GMCHAIN")
+WORK_TYPES = ("ANY", "GMTF", "GMPROTH", "GMPRP", "GMPMINUS1", "GMECM", "GMCHAIN")
 RESULT_LIMIT = 16 * 1024
 DEFAULT_INTERVAL = 60
 DEFAULT_SERVER = "https://gmnet.gaussianmersenne.workers.dev"
@@ -43,6 +43,9 @@ REQUEST_TYPE_ALIASES = {
     "pm1s1": "GMPMINUS1",
     "p1-stage1": "GMPMINUS1",
     "stage1": "GMPMINUS1",
+    "tf": "GMTF",
+    "trial": "GMTF",
+    "trial-factor": "GMTF",
     "ecm": "GMECM",
     "mixed": "GMCHAIN",
     "chain": "GMCHAIN",
@@ -55,13 +58,17 @@ REQUEST_TYPE_PROFILES = {
     "pm1s1": "pm1-stage1",
     "p1-stage1": "pm1-stage1",
     "stage1": "pm1-stage1",
+    "tf": "tf",
+    "trial": "tf",
+    "trial-factor": "tf",
     "mixed": "mixed",
     "chain": "mixed",
 }
-CAMPAIGN_PROFILES = ("default", "pm1-stage1", "mixed")
+CAMPAIGN_PROFILES = ("default", "tf", "pm1-stage1", "mixed")
 CAMPAIGN_CONFIG_KEYS = (
     "campaign_mode", "pm1_b1", "pm1_b2", "base",
     "ecm_b1", "ecm_b2", "curves", "sieve_limit", "chunk_bits",
+    "tf_from_bits", "tf_to_bits", "target_family", "tf_chunk_candidates", "tf_sieve_prime",
     "min_exponent", "max_exponent",
 )
 
@@ -380,10 +387,39 @@ def campaign_request_payload(
 ) -> Dict[str, Any]:
     profile = str(profile or "default").lower()
     if profile not in CAMPAIGN_PROFILES:
-        raise ValueError("campaign_mode must be default, pm1-stage1, or mixed")
+        raise ValueError("campaign_mode must be default, tf, pm1-stage1, or mixed")
 
     if profile == "default":
-        return {"work_type": configured_work_type}
+        payload = {"work_type": configured_work_type}
+        if configured_work_type in ("GMPROTH", "GMPRP", "GMPMINUS1", "GMECM", "GMCHAIN"):
+            target_family = str(source.get("target_family", "BOTH")).upper()
+            if target_family not in ("GM", "GQ", "BOTH"):
+                raise ValueError("target_family must be GM, GQ, or BOTH")
+            payload["target_family"] = target_family
+        return payload
+
+    if profile == "tf":
+        from_bits = _integer_option(source, "tf_from_bits", 40, 8, 63)
+        to_bits = _integer_option(source, "tf_to_bits", 52, 9, 64)
+        if to_bits <= from_bits:
+            raise ValueError("tf_to_bits must be greater than tf_from_bits")
+        target_family = str(source.get("target_family", "BOTH")).upper()
+        if target_family not in ("GM", "GQ", "BOTH"):
+            raise ValueError("target_family must be GM, GQ, or BOTH")
+        return {
+            "work_type": "GMTF",
+            "generate_if_missing": True,
+            "request_profile": "tf",
+            "tf_from_bits": from_bits,
+            "tf_to_bits": to_bits,
+            "target_family": target_family,
+            "tf_chunk_candidates": _integer_option(source, "tf_chunk_candidates", 4_194_304, 1024, 268_435_456),
+            "tf_sieve_prime": _integer_option(source, "tf_sieve_prime", 65_536, 97, 2_000_000),
+        }
+
+    target_family = str(source.get("target_family", "BOTH")).upper()
+    if target_family not in ("GM", "GQ", "BOTH"):
+        raise ValueError("target_family must be GM, GQ, or BOTH")
 
     sieve_limit = _integer_option(
         source, "sieve_limit", 1_000_000_000_000, 0, 9_999_999_999_999_999_999
@@ -405,6 +441,7 @@ def campaign_request_payload(
             "base": base,
             "sieve_limit": sieve_limit,
             "chunk_bits": chunk_bits,
+            "target_family": target_family,
         }
 
     pm1_b1 = _integer_option(source, "pm1_b1", 100_000, 2, 4_294_967_295)
@@ -427,6 +464,7 @@ def campaign_request_payload(
         "curves": curves,
         "sieve_limit": sieve_limit,
         "chunk_bits": chunk_bits,
+        "target_family": target_family,
     }
 
 
@@ -441,6 +479,11 @@ def campaign_options_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         ("curves", "curves"),
         ("sieve_limit", "sieve_limit"),
         ("chunk_bits", "chunk_bits"),
+        ("tf_from_bits", "tf_from_bits"),
+        ("tf_to_bits", "tf_to_bits"),
+        ("target_family", "target_family"),
+        ("tf_chunk_candidates", "tf_chunk_candidates"),
+        ("tf_sieve_prime", "tf_sieve_prime"),
     ):
         value = getattr(args, argument, None)
         if value is not None:
@@ -521,7 +564,7 @@ def request_specific_work(
     profile = REQUEST_TYPE_PROFILES.get(request_key, "default")
     if canonical is None:
         raise ValueError(
-            "Unknown request type. Use p1, p1s1, ecm, mixed, prp, exact, or proth."
+            "Unknown request type. Use tf, p1, p1s1, ecm, mixed, prp, exact, or proth."
         )
     if exponent is not None and exponent_range is not None:
         raise ValueError("Use --exponent or --range, not both.")
@@ -588,21 +631,55 @@ def parse_worktodo_signature(line: str) -> Dict[str, Any]:
         exponent = int(parts[0])
     except (ValueError, IndexError):
         return {}
-    signature: Dict[str, Any] = {"work_type": work_type.upper(), "exponent": exponent}
-    if signature["work_type"] == "GMPMINUS1" and len(parts) >= 3:
-        signature.update({"B1": parts[1], "B2": parts[2]})
-    elif signature["work_type"] == "GMECM" and len(parts) >= 4:
-        signature.update({"B1": parts[1], "B2": parts[2], "curves": int(parts[3])})
-        if len(parts) >= 5:
-            signature["sigma"] = parts[4]
-    elif signature["work_type"] == "GMCHAIN" and len(parts) >= 6:
-        signature.update({
-            "pm1_B1": parts[1],
-            "pm1_B2": parts[2],
-            "ecm_B1": parts[3],
-            "ecm_B2": parts[4],
-            "curves": int(parts[5]),
-        })
+    work_type = work_type.upper()
+    signature: Dict[str, Any] = {"work_type": work_type, "exponent": exponent}
+    families = {"GM", "GQ", "BOTH"}
+
+    if work_type == "GMTF" and len(parts) >= 3:
+        try:
+            signature.update({
+                "tf_from_bits": int(parts[1]),
+                "tf_to_bits": int(parts[2]),
+                "target_family": (parts[3] if len(parts) >= 4 else "BOTH").upper(),
+                "tf_chunk_candidates": int(parts[4]) if len(parts) >= 5 else 4_194_304,
+                "tf_sieve_prime": int(parts[5]) if len(parts) >= 6 else 65_536,
+            })
+        except ValueError:
+            return {}
+        return signature
+
+    target_family = "GM"
+    if len(parts) > 1 and parts[-1].upper() in families:
+        target_family = parts[-1].upper()
+        parts = parts[:-1]
+    signature["target_family"] = target_family
+
+    try:
+        if work_type in ("GMPROTH", "GMPRP"):
+            if len(parts) >= 2:
+                signature["sieve_limit"] = parts[1]
+        elif work_type == "GMPMINUS1" and len(parts) >= 3:
+            signature.update({"B1": parts[1], "B2": parts[2]})
+            if len(parts) >= 4:
+                signature["base"] = parts[3]
+        elif work_type == "GMECM" and len(parts) >= 4:
+            signature.update({
+                "B1": parts[1], "B2": parts[2], "curves": int(parts[3]),
+            })
+            if len(parts) >= 5:
+                signature["sigma"] = parts[4]
+        elif work_type == "GMCHAIN" and len(parts) >= 3:
+            signature.update({"pm1_B1": parts[1], "pm1_B2": parts[2]})
+            if len(parts) >= 6:
+                signature.update({
+                    "ecm_B1": parts[3],
+                    "ecm_B2": parts[4],
+                    "curves": int(parts[5]),
+                })
+            if len(parts) >= 9:
+                signature["finish"] = parts[8].lower()
+    except (ValueError, IndexError):
+        return {}
     return signature
 
 
@@ -627,8 +704,32 @@ def assignment_matches_result(assignment: Dict[str, Any], result: Dict[str, Any]
     if not signature:
         return True
     work_type = signature.get("work_type")
+    requested_family = str(signature.get("target_family", "GM")).upper()
+    result_family = str(result.get("target_family", "GM")).upper()
+    if work_type != "GMTF":
+        if requested_family == "BOTH":
+            if result_family not in ("GM", "GQ"):
+                return False
+        elif requested_family != result_family:
+            return False
+
     if work_type in ("GMPROTH", "GMPRP"):
         return True
+
+    if work_type == "GMTF":
+        try:
+            return (
+                int(signature.get("tf_from_bits")) == int(result.get("tf_from_bits"))
+                and int(signature.get("tf_to_bits")) == int(result.get("tf_to_bits"))
+                and str(signature.get("target_family", "BOTH")).upper()
+                    == str(result.get("target_family", "BOTH")).upper()
+                and int(signature.get("tf_chunk_candidates"))
+                    == int(result.get("tf_chunk_candidates", signature.get("tf_chunk_candidates")))
+                and int(signature.get("tf_sieve_prime"))
+                    == int(result.get("tf_sieve_prime", signature.get("tf_sieve_prime")))
+            )
+        except (TypeError, ValueError):
+            return False
 
     result_b1 = optional_text(result.get("B1"))
     result_b2 = optional_text(result.get("B2"))
@@ -672,34 +773,78 @@ def assignment_matches_result(assignment: Dict[str, Any], result: Dict[str, Any]
     return False
 
 
+def result_completes_assignment_family(signature: Dict[str, Any], result: Dict[str, Any]) -> bool:
+    work_type = str(signature.get("work_type", ""))
+    mode = str(result.get("mode", ""))
+    outcome = str(result.get("outcome", ""))
+    if work_type == "GMTF" or outcome == "factor":
+        return True
+    if work_type in ("GMPROTH", "GMPRP", "GMECM"):
+        return True
+    if work_type == "GMPMINUS1":
+        try:
+            stage = int(result.get("stage"))
+            return stage == (1 if int(signature["B2"]) <= int(signature["B1"]) else 2)
+        except (KeyError, TypeError, ValueError):
+            return False
+    if work_type != "GMCHAIN":
+        return False
+    finish = str(signature.get("finish", "proth")).lower()
+    if mode in ("gm-proth", "gm-prp"):
+        return True
+    if mode == "gm-ecm":
+        return finish == "factor"
+    if mode != "gm-pm1":
+        return False
+    try:
+        stage = int(result.get("stage"))
+        pm1_final = 1 if int(signature["pm1_B2"]) <= int(signature["pm1_B1"]) else 2
+    except (KeyError, TypeError, ValueError):
+        return False
+    return stage == pm1_final and signature.get("ecm_B1") is None and finish == "factor"
+
+
 def assignment_has_local_result(config: Dict[str, Any], assignment: Dict[str, Any]) -> bool:
     workdir = Path(config["workdir"])
+    signature = parse_worktodo_signature(str(assignment.get("worktodo_line", "")))
+    requested_family = str(signature.get("target_family", "GM")).upper()
+    completed_families = set()
     for path in result_files(workdir):
         try:
             if path.stat().st_size > RESULT_LIMIT:
                 continue
             result = json.loads(path.read_text(encoding="utf-8"))
-            if assignment_matches_result(assignment, result):
+            if not assignment_matches_result(assignment, result):
+                continue
+            if not result_completes_assignment_family(signature, result):
+                continue
+            if signature.get("work_type") == "GMTF":
+                return True
+            family = str(result.get("target_family", "GM")).upper()
+            if family in ("GM", "GQ"):
+                completed_families.add(family)
+            if requested_family != "BOTH" and family == requested_family:
                 return True
         except (OSError, ValueError, json.JSONDecodeError):
             continue
-    return False
+    return requested_family == "BOTH" and completed_families == {"GM", "GQ"}
 
 
 def compatible(work_type: str, mode: str) -> bool:
     return {
+        "GMTF": mode == "gm-tf",
         "GMPROTH": mode == "gm-proth",
         "GMPRP": mode == "gm-prp",
         "GMPMINUS1": mode == "gm-pm1",
         "GMECM": mode == "gm-ecm",
-        "GMCHAIN": mode in ("gm-pm1", "gm-ecm"),
+        "GMCHAIN": mode in ("gm-pm1", "gm-ecm", "gm-proth", "gm-prp"),
     }.get(work_type, False)
 
 
 def result_files(workdir: Path) -> Iterable[Path]:
     for path in sorted(workdir.rglob("*.json")):
         name = path.name.lower()
-        if name.startswith("gm_") and name.endswith("_result.json"):
+        if name.startswith(("gm_", "gq_")) and name.endswith("_result.json"):
             yield path
 
 
@@ -812,11 +957,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--start", nargs="?", const="", metavar="NICKNAME", help="join when needed, then run continuously")
     p.add_argument(
         "--request", choices=tuple(REQUEST_TYPE_ALIASES),
-        help="request P-1, Stage-1-only P-1, ECM, factor-only mixed P-1+ECM, PRP, or Proth work",
+        help="request GPU TF, P-1, Stage-1-only P-1, ECM, mixed P-1+ECM, PRP, or Proth work",
     )
     p.add_argument(
         "--campaign", choices=CAMPAIGN_PROFILES,
-        help="continuous request profile: default, pm1-stage1, or mixed",
+        help="continuous request profile: default, tf, pm1-stage1, or mixed",
     )
     scope = p.add_mutually_exclusive_group()
     scope.add_argument("--exponent", type=int, metavar="P", help="use one prime exponent")
@@ -833,6 +978,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--curves", type=int, help="ECM curve count for mixed campaigns")
     p.add_argument("--sieve-limit", type=int, help="admissible q=4kp+1 sieve limit")
     p.add_argument("--chunk-bits", type=int, help="P-1/ECM Stage 2 product chunk size")
+    p.add_argument("--tf-from-bits", type=int, help="GPU TF lower q bit, inclusive")
+    p.add_argument("--tf-to-bits", type=int, help="GPU TF upper q bit, exclusive")
+    p.add_argument("--target-family", choices=("GM", "GQ", "BOTH"), help="Gaussian family for TF, P-1, ECM, PRP and Proth")
+    p.add_argument("--tf-chunk-candidates", type=int, help="raw k span per GPU TF checkpoint")
+    p.add_argument("--tf-sieve-prime", type=int, help="largest host sieve prime before GPU TF")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="synchronize once and exit")
     mode.add_argument("--loop", action="store_true", help="synchronize continuously")
@@ -858,6 +1008,8 @@ def main() -> int:
         value is not None for value in (
             args.pm1_b1, args.pm1_b2, args.base, args.ecm_b1,
             args.ecm_b2, args.curves, args.sieve_limit, args.chunk_bits,
+            args.tf_from_bits, args.tf_to_bits, args.target_family,
+            args.tf_chunk_candidates, args.tf_sieve_prime,
         )
     )
     try:
