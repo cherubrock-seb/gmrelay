@@ -13,7 +13,7 @@ PrMers performs the GPU calculations. GMRelay handles the network workflow:
 - requests assignments from GMNet;
 - adds native Gaussian Mersenne lines to `worktodo.txt`;
 - renews active assignment leases;
-- detects `gm_*_result.json` files written by PrMers;
+- detects both `gm_*_result.json` and `gq_*_result.json` files written by PrMers;
 - submits results automatically;
 - removes completed lines from the local worktodo;
 - keeps a selected campaign filled in continuous loop mode.
@@ -188,3 +188,38 @@ GMNet:  https://gmnet.gaussianmersenne.workers.dev/
 PrMers: https://github.com/cherubrock-seb/PrMers
 GMRelay: https://github.com/cherubrock-seb/gmrelay
 ```
+
+## GMRelay 1.7 full Gaussian-pair campaigns
+
+Request one or several Gaussian-pair GPU trial-factoring assignments:
+
+    python3 gmrelay.py --request tf --range 15317251 16000000 \
+      --tf-from-bits 40 --tf-to-bits 52 --target-family BOTH --count 4
+
+Keep a continuous TF queue:
+
+    python3 gmrelay.py --campaign tf --range 15317251 16000000 \
+      --tf-from-bits 40 --tf-to-bits 52 --target-family BOTH --loop
+
+GMRelay writes native entries such as:
+
+    GMTF=15317251,40,52,BOTH,4194304,65536
+
+and matches schema-v2 `gm-tf` JSON by exponent, family, bit range, chunk span,
+and sieve bound before submission.
+
+## Full GM/GQ work in 1.7
+
+Every request type accepts `--target-family GM`, `--target-family GQ`, or
+`--target-family BOTH`. BOTH is the default for newly generated work.
+
+Examples:
+
+    python3 gmrelay.py --request p1 --exponent 15317251 --target-family BOTH
+    python3 gmrelay.py --request ecm --exponent 15317251 --target-family BOTH
+    python3 gmrelay.py --request prp --exponent 15317251 --target-family BOTH
+    python3 gmrelay.py --request exact --exponent 15317251 --target-family BOTH
+
+GMRelay waits for both family result files before treating a non-TF BOTH
+assignment as locally complete. For GMCHAIN it also distinguishes intermediate
+P-1/ECM results from the configured final phase.
